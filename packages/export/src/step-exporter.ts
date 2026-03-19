@@ -1,0 +1,1147 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/**
+ * IFC STEP file exporter
+ *
+ * Exports IFC data store to ISO 10303-21 STEP format.
+ * Supports applying property and root attribute mutations before export.
+ */
+
+import type { IfcDataStore } from '@ifc-lite/parser';
+import {
+  EntityExtractor,
+  generateHeader,
+  getAttributeNames,
+  serializeValue,
+  ref,
+  type StepValue,
+} from '@ifc-lite/parser';
+import type { MutablePropertyView } from '@ifc-lite/mutations';
+import type { PropertySet, Property, QuantitySet } from '@ifc-lite/data';
+import { PropertyValueType, QuantityType } from '@ifc-lite/data';
+import { collectReferencedEntityIds, getVisibleEntityIds, collectStyleEntities } from './reference-collector.js';
+import { convertStepLine, needsConversion, type IfcSchemaVersion } from './schema-converter.js';
+
+/**
+ * Options for STEP export
+ */
+export interface StepExportOptions {
+  /** IFC schema version for the output file (any version, will convert if needed) */
+  schema: 'IFC2X3' | 'IFC4' | 'IFC4X3' | 'IFC5';
+  /** File description */
+  description?: string;
+  /** Author name */
+  author?: string;
+  /** Organization name */
+  organization?: string;
+  /** Application name (defaults to 'ifc-lite') */
+  application?: string;
+  /** Output filename */
+  filename?: string;
+
+  /** Include original geometry entities (default: true) */
+  includeGeometry?: boolean;
+  /** Include property sets (default: true) */
+  includeProperties?: boolean;
+  /** Include quantity sets (default: true) */
+  includeQuantities?: boolean;
+  /** Include relationships (default: true) */
+  includeRelationships?: boolean;
+
+  /** Apply mutations from MutablePropertyView (default: true if provided) */
+  applyMutations?: boolean;
+  /** Only export entities with mutations (delta export) */
+  deltaOnly?: boolean;
+
+  /** Only export entities currently visible in the viewer */
+  visibleOnly?: boolean;
+  /** Hidden entity IDs (local expressIds) — required when visibleOnly is true */
+  hiddenEntityIds?: Set<number>;
+  /** Isolated entity IDs (local expressIds, null = no isolation active) */
+  isolatedEntityIds?: Set<number> | null;
+
+  /** Progress callback for async export */
+  onProgress?: (progress: StepExportProgress) => void;
+}
+
+/**
+ * Progress information during STEP export
+ */
+export interface StepExportProgress {
+  /** Current phase of export */
+  phase: 'preparing' | 'entities' | 'assembling';
+  /** Progress 0-1 */
+  percent: number;
+  /** Number of entities processed so far */
+  entitiesProcessed: number;
+  /** Total entities to process */
+  entitiesTotal: number;
+}
+
+/**
+ * Result of STEP export
+ */
+export interface StepExportResult {
+  /** STEP file content as bytes (avoids V8 string length limit for large files) */
+  content: Uint8Array;
+  /** Statistics about the export */
+  stats: {
+    /** Total entities exported */
+    entityCount: number;
+    /** New entities created for mutations */
+    newEntityCount: number;
+    /** Entities modified by mutations */
+    modifiedEntityCount: number;
+    /** File size in bytes */
+    fileSize: number;
+  };
+}
+
+/**
+ * IFC STEP file exporter
+ */
+export class StepExporter {
+  private dataStore: IfcDataStore;
+  private mutationView: MutablePropertyView | null;
+  private nextExpressId: number;
+  private entityExtractor: EntityExtractor | null;
+
+  constructor(dataStore: IfcDataStore, mutationView?: MutablePropertyView) {
+    this.dataStore = dataStore;
+    this.mutationView = mutationView || null;
+    // Start new IDs after the highest existing ID
+    this.nextExpressId = this.findMaxExpressId() + 1;
+    this.entityExtractor = dataStore.source ? new EntityExtractor(dataStore.source) : null;
+  }
+
+  /**
+   * Export to STEP format
+   */
+  export(options: StepExportOptions): StepExportResult {
+    const entities: string[] = [];
+    let newEntityCount = 0;
+    let modifiedEntityCount = 0;
+
+    // Determine target schema from options, source schema from data store
+    const schema = options.schema || (this.dataStore.schemaVersion as IfcSchemaVersion) || 'IFC4';
+    const sourceSchema = (this.dataStore.schemaVersion as IfcSchemaVersion) || 'IFC4';
+    const converting = needsConversion(sourceSchema, schema);
+
+    // Generate header
+    const header = generateHeader({
+      schema,
+      description: options.description || 'Exported from ifc-lite',
+      author: options.author || '',
+      organization: options.organization || '',
+      application: options.application || 'ifc-lite',
+      filename: options.filename || 'export.ifc',
+    });
+
+    // Collect entities that need to be modified or created
+    const modifiedEntities = new Set<number>();
+    const modifiedPsets = new Map<number, Set<string>>(); // entityId -> psetNames being modified
+    const modifiedAttributes = new Map<number, Map<string, string>>();
+    const newPropertySets: Array<{ entityId: number; psets: PropertySet[] }> = [];
+    const newQuantitySets: Array<{ entityId: number; qsets: QuantitySet[] }> = [];
+    const typeOwnedPsetNamesByEntity = new Map<number, Set<string>>();
+    const typeOwnedPsetIdsByEntity = new Map<number, number[]>();
+    const rewrittenEntityIds = new Set<number>();
+    const rewrittenEntityLines = new Map<number, string>();
+
+    // Track property set IDs and relationship IDs to skip
+    const skipPropertySetIds = new Set<number>();
+    const skipRelationshipIds = new Set<number>();
+
+    // Process mutations if we have a mutation view
+    if (this.mutationView && (options.applyMutations !== false)) {
+      const mutations = this.mutationView.getMutations();
+
+      // Group mutations by entity, separating property vs quantity mutations
+      const entityPropMutations = new Map<number, Set<string>>();
+      const entityQuantMutations = new Map<number, Set<string>>();
+      for (const mutation of mutations) {
+        if (mutation.type === 'UPDATE_ATTRIBUTE' && mutation.attributeName) {
+          modifiedEntities.add(mutation.entityId);
+          if (!modifiedAttributes.has(mutation.entityId)) {
+            modifiedAttributes.set(mutation.entityId, new Map());
+          }
+          modifiedAttributes.get(mutation.entityId)!.set(
+            mutation.attributeName,
+            mutation.newValue == null ? '' : String(mutation.newValue),
+          );
+          continue;
+        }
+
+        if (!mutation.psetName) continue;
+
+        const isQuantity = mutation.type === 'CREATE_QUANTITY' || mutation.type === 'UPDATE_QUANTITY' || mutation.type === 'DELETE_QUANTITY';
+        const targetMap = isQuantity ? entityQuantMutations : entityPropMutations;
+
+        if (!targetMap.has(mutation.entityId)) {
+          targetMap.set(mutation.entityId, new Set());
+        }
+        targetMap.get(mutation.entityId)!.add(mutation.psetName);
+      }
+
+      // Collect modified property sets and find original psets to skip
+      for (const [entityId, psetNames] of entityPropMutations) {
+        modifiedEntities.add(entityId);
+        modifiedPsets.set(entityId, psetNames);
+        modifiedEntityCount++;
+
+        // Get the FULL mutated property sets for this entity (merged base + mutations)
+        const allPsets = this.mutationView.getForEntity(entityId);
+        const relevantPsets = allPsets.filter(pset => psetNames.has(pset.name));
+        const relDefinedPsetNames = new Set<string>();
+
+        if (relevantPsets.length > 0) {
+          newPropertySets.push({ entityId, psets: relevantPsets });
+        }
+
+        // Find original property set IDs and relationship IDs to skip
+        // Look for IfcRelDefinesByProperties that reference this entity
+        for (const [relId, relRef] of this.dataStore.entityIndex.byId) {
+          const relType = relRef.type.toUpperCase();
+          if (relType === 'IFCRELDEFINESBYPROPERTIES') {
+            // Parse the relationship to check if it references our entity
+            const relatedEntities = this.getRelatedEntities(relId);
+            const relatedPsetId = this.getRelatedPropertySet(relId);
+
+            if (relatedEntities.includes(entityId) && relatedPsetId) {
+              // Check if this pset is one we're modifying
+              const psetName = this.getPropertySetName(relatedPsetId);
+              if (psetName) {
+                relDefinedPsetNames.add(psetName);
+              }
+              if (psetName && psetNames.has(psetName)) {
+                skipRelationshipIds.add(relId);
+                skipPropertySetIds.add(relatedPsetId);
+                // Also skip the individual properties in this pset
+                const propIds = this.getPropertyIdsInSet(relatedPsetId);
+                for (const propId of propIds) {
+                  skipPropertySetIds.add(propId);
+                }
+              }
+            }
+          }
+        }
+
+        if (this.isTypeEntity(entityId)) {
+          const typeOwnedPsetIds = this.getTypeOwnedHasPropertySetIds(entityId);
+          const typeOwnedAffected = new Set<string>();
+
+          for (const psetId of typeOwnedPsetIds) {
+            const psetName = this.getPropertySetName(psetId);
+            if (!psetName || !psetNames.has(psetName)) continue;
+            typeOwnedAffected.add(psetName);
+            skipPropertySetIds.add(psetId);
+            const propIds = this.getPropertyIdsInSet(psetId);
+            for (const propId of propIds) {
+              skipPropertySetIds.add(propId);
+            }
+          }
+
+          for (const psetName of psetNames) {
+            if (!relDefinedPsetNames.has(psetName)) {
+              typeOwnedAffected.add(psetName);
+            }
+          }
+
+          if (typeOwnedAffected.size > 0) {
+            typeOwnedPsetNamesByEntity.set(entityId, typeOwnedAffected);
+            typeOwnedPsetIdsByEntity.set(entityId, typeOwnedPsetIds);
+            rewrittenEntityIds.add(entityId);
+          }
+        }
+      }
+
+      // Collect modified quantity sets (only if quantities are included)
+      if (options.includeQuantities === false) entityQuantMutations.clear();
+      for (const [entityId, qsetNames] of entityQuantMutations) {
+        modifiedEntities.add(entityId);
+        if (!modifiedPsets.has(entityId)) modifiedEntityCount++;
+
+        const allQsets = this.mutationView.getQuantitiesForEntity(entityId);
+        const relevantQsets = allQsets.filter(qset => qsetNames.has(qset.name));
+
+        if (relevantQsets.length > 0) {
+          newQuantitySets.push({ entityId, qsets: relevantQsets });
+        }
+
+        // Skip original quantity set entities (IfcElementQuantity)
+        for (const [relId, relRef] of this.dataStore.entityIndex.byId) {
+          const relType = relRef.type.toUpperCase();
+          if (relType === 'IFCRELDEFINESBYPROPERTIES') {
+            const relatedEntities = this.getRelatedEntities(relId);
+            const relatedPsetId = this.getRelatedPropertySet(relId);
+
+            if (relatedEntities.includes(entityId) && relatedPsetId) {
+              const qsetName = this.getElementQuantityName(relatedPsetId);
+              if (qsetName && qsetNames.has(qsetName)) {
+                skipRelationshipIds.add(relId);
+                skipPropertySetIds.add(relatedPsetId);
+                const quantIds = this.getPropertyIdsInSet(relatedPsetId);
+                for (const quantId of quantIds) {
+                  skipPropertySetIds.add(quantId);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      for (const [entityId] of modifiedAttributes) {
+        if (!entityPropMutations.has(entityId) && !entityQuantMutations.has(entityId)) {
+          modifiedEntityCount++;
+        }
+      }
+    }
+
+    // If delta only, only export modified entities
+    if (options.deltaOnly && modifiedEntities.size === 0) {
+      const emptyContent = new TextEncoder().encode(header + 'DATA;\nENDSEC;\nEND-ISO-10303-21;\n');
+      return {
+        content: emptyContent,
+        stats: {
+          entityCount: 0,
+          newEntityCount: 0,
+          modifiedEntityCount: 0,
+          fileSize: emptyContent.byteLength,
+        },
+      };
+    }
+
+    // Build visible-only closure if requested
+    let allowedEntityIds: Set<number> | null = null;
+    if (options.visibleOnly && this.dataStore.source) {
+      const { roots, hiddenProductIds } = getVisibleEntityIds(
+        this.dataStore,
+        options.hiddenEntityIds ?? new Set(),
+        options.isolatedEntityIds ?? null,
+      );
+      allowedEntityIds = collectReferencedEntityIds(
+        roots,
+        this.dataStore.source,
+        this.dataStore.entityIndex.byId,
+        hiddenProductIds,
+      );
+      // Second pass: collect IFCSTYLEDITEM entities that reference included
+      // geometry. Styled items reference geometry items but nothing references
+      // them back, so the forward closure misses them.
+      collectStyleEntities(
+        allowedEntityIds,
+        this.dataStore.source,
+        this.dataStore.entityIndex,
+      );
+    }
+
+    // Export original entities from source buffer, SKIPPING modified property sets
+    if (!options.deltaOnly && this.dataStore.source) {
+      const decoder = new TextDecoder();
+      const source = this.dataStore.source;
+
+      // Extract existing entities from source
+      for (const [expressId, entityRef] of this.dataStore.entityIndex.byId) {
+        // Skip entities outside the visible closure
+        if (allowedEntityIds !== null && !allowedEntityIds.has(expressId)) {
+          continue;
+        }
+
+        // Skip property sets/relationships that are being replaced
+        if (skipPropertySetIds.has(expressId) || skipRelationshipIds.has(expressId)) {
+          continue;
+        }
+
+        // Skip type entities whose HasPropertySets attribute will be rewritten
+        if (rewrittenEntityIds.has(expressId)) {
+          continue;
+        }
+
+        // Skip if we're only doing geometry or specific types
+        const entityType = entityRef.type.toUpperCase();
+
+        // Skip geometry if not included
+        if (options.includeGeometry === false && this.isGeometryEntity(entityType)) {
+          continue;
+        }
+
+        // Get original entity text
+        const entityText = decoder.decode(
+          source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
+        );
+        const nextEntityText = modifiedAttributes.has(expressId)
+          ? this.applyAttributeMutations(entityText, entityType, modifiedAttributes.get(expressId)!)
+          : entityText;
+
+        // Apply schema conversion if exporting to a different schema version
+        if (converting) {
+          const converted = convertStepLine(nextEntityText, sourceSchema, schema);
+          if (converted !== null) {
+            entities.push(converted);
+          }
+          // null means entity should be skipped (no valid representation in target schema)
+        } else {
+          entities.push(nextEntityText);
+        }
+      }
+    }
+
+    // Generate new property entities for mutations (these REPLACE the skipped ones)
+    for (const { entityId, psets } of newPropertySets) {
+      const newEntities = this.generatePropertySetEntities(
+        entityId,
+        psets,
+        typeOwnedPsetNamesByEntity.get(entityId)
+      );
+      entities.push(...newEntities.lines);
+      newEntityCount += newEntities.count;
+
+      const typeOwnedPsetNames = typeOwnedPsetNamesByEntity.get(entityId);
+      if (typeOwnedPsetNames && typeOwnedPsetNames.size > 0) {
+        const rewritten = this.rewriteTypeEntityHasPropertySets(
+          entityId,
+          typeOwnedPsetIdsByEntity.get(entityId) ?? [],
+          typeOwnedPsetNames,
+          newEntities.generatedTypeOwnedPsetIds
+        );
+        if (rewritten) {
+          rewrittenEntityLines.set(entityId, rewritten);
+        }
+      }
+    }
+
+    // Handle type-owned pset deletions with no replacement pset content
+    for (const [entityId, typeOwnedPsetNames] of typeOwnedPsetNamesByEntity) {
+      if (rewrittenEntityLines.has(entityId)) continue;
+      const rewritten = this.rewriteTypeEntityHasPropertySets(
+        entityId,
+        typeOwnedPsetIdsByEntity.get(entityId) ?? [],
+        typeOwnedPsetNames,
+        new Map()
+      );
+      if (rewritten) {
+        rewrittenEntityLines.set(entityId, rewritten);
+      }
+    }
+
+    // Generate new quantity entities for mutations
+    for (const { entityId, qsets } of newQuantitySets) {
+      const newEntities = this.generateQuantitySetEntities(entityId, qsets);
+      entities.push(...newEntities.lines);
+      newEntityCount += newEntities.count;
+    }
+
+    for (const rewrittenLine of rewrittenEntityLines.values()) {
+      entities.push(rewrittenLine);
+    }
+
+    // Assemble final file as Uint8Array chunks to avoid V8 string length limit
+    const content = assembleStepBytes(header, entities);
+
+    return {
+      content,
+      stats: {
+        entityCount: entities.length,
+        newEntityCount,
+        modifiedEntityCount,
+        fileSize: content.byteLength,
+      },
+    };
+  }
+
+  /**
+   * Async export that yields to the event loop periodically, keeping the
+   * UI responsive during large exports. Calls onProgress with live stats.
+   */
+  async exportAsync(options: StepExportOptions): Promise<StepExportResult> {
+    const onProgress = options.onProgress;
+
+    // Report preparing phase
+    const totalEntities = this.dataStore.entityIndex.byId.size;
+    if (onProgress) onProgress({ phase: 'preparing', percent: 0, entitiesProcessed: 0, entitiesTotal: totalEntities });
+    await new Promise(r => setTimeout(r, 0));
+
+    // The sync export does the heavy lifting — we can't easily break it into
+    // chunks without duplicating the entire method, so we report phases around it.
+    if (onProgress) onProgress({ phase: 'entities', percent: 0.1, entitiesProcessed: 0, entitiesTotal: totalEntities });
+    await new Promise(r => setTimeout(r, 0));
+
+    const result = this.export(options);
+
+    if (onProgress) onProgress({ phase: 'assembling', percent: 0.95, entitiesProcessed: totalEntities, entitiesTotal: totalEntities });
+    await new Promise(r => setTimeout(r, 0));
+
+    return result;
+  }
+
+  /**
+   * Export only property/quantity changes (lightweight export)
+   */
+  exportPropertiesOnly(options: Omit<StepExportOptions, 'includeGeometry'>): StepExportResult {
+    return this.export({
+      ...options,
+      includeGeometry: false,
+      deltaOnly: true,
+    });
+  }
+
+  /**
+   * Generate STEP entities for property sets
+   */
+  private generatePropertySetEntities(
+    entityId: number,
+    psets: PropertySet[],
+    typeOwnedPsetNames?: Set<string>
+  ): { lines: string[]; count: number; generatedTypeOwnedPsetIds: Map<string, number> } {
+    const lines: string[] = [];
+    let count = 0;
+    const generatedTypeOwnedPsetIds = new Map<string, number>();
+
+    for (const pset of psets) {
+      const propertyIds: number[] = [];
+
+      // Create IfcPropertySingleValue for each property
+      for (const prop of pset.properties) {
+        const propId = this.nextExpressId++;
+        count++;
+
+        const valueStr = this.serializePropertyValue(prop.value, prop.type);
+        const unitStr = prop.unit ? ref(this.findUnitId(prop.unit)) : null;
+
+        // #ID=IFCPROPERTYSINGLEVALUE('Name',$,Value,Unit);
+        const line = `#${propId}=IFCPROPERTYSINGLEVALUE('${this.escapeStepString(prop.name)}',$,${valueStr},${unitStr ? serializeValue(unitStr) : '$'});`;
+        lines.push(line);
+        propertyIds.push(propId);
+      }
+
+      // Create IfcPropertySet
+      const psetId = this.nextExpressId++;
+      count++;
+
+      const propRefs = propertyIds.map(id => `#${id}`).join(',');
+      const globalId = this.generateGlobalId();
+
+      // #ID=IFCPROPERTYSET('GlobalId',$,'Name',$,(#props));
+      const psetLine = `#${psetId}=IFCPROPERTYSET('${globalId}',$,'${this.escapeStepString(pset.name)}',$,(${propRefs}));`;
+      lines.push(psetLine);
+
+      if (typeOwnedPsetNames?.has(pset.name)) {
+        generatedTypeOwnedPsetIds.set(pset.name, psetId);
+      } else {
+        // Create IfcRelDefinesByProperties to link pset to entity
+        const relId = this.nextExpressId++;
+        count++;
+
+        const relGlobalId = this.generateGlobalId();
+        // #ID=IFCRELDEFINESBYPROPERTIES('GlobalId',$,$,$,(#entity),#pset);
+        const relLine = `#${relId}=IFCRELDEFINESBYPROPERTIES('${relGlobalId}',$,$,$,(#${entityId}),#${psetId});`;
+        lines.push(relLine);
+      }
+    }
+
+    return { lines, count, generatedTypeOwnedPsetIds };
+  }
+
+  /**
+   * Generate STEP entities for quantity sets (IfcElementQuantity)
+   */
+  private generateQuantitySetEntities(
+    entityId: number,
+    qsets: QuantitySet[]
+  ): { lines: string[]; count: number } {
+    const lines: string[] = [];
+    let count = 0;
+
+    for (const qset of qsets) {
+      const quantityIds: number[] = [];
+
+      for (const q of qset.quantities) {
+        const qId = this.nextExpressId++;
+        count++;
+
+        const ifcType = this.quantityTypeToIfcType(q.type);
+        // #ID=IFCQUANTITYLENGTH('Name',$,$,Value,$);
+        const val = this.toStepReal(q.value);
+        const line = `#${qId}=${ifcType}('${this.escapeStepString(q.name)}',$,$,${val},$);`;
+        lines.push(line);
+        quantityIds.push(qId);
+      }
+
+      // Create IfcElementQuantity
+      const qsetId = this.nextExpressId++;
+      count++;
+
+      const quantRefs = quantityIds.map(id => `#${id}`).join(',');
+      const globalId = this.generateGlobalId();
+
+      // #ID=IFCELEMENTQUANTITY('GlobalId',$,'Name',$,$,(#quants));
+      const qsetLine = `#${qsetId}=IFCELEMENTQUANTITY('${globalId}',$,'${this.escapeStepString(qset.name)}',$,$,(${quantRefs}));`;
+      lines.push(qsetLine);
+
+      // Create IfcRelDefinesByProperties to link qset to entity
+      const relId = this.nextExpressId++;
+      count++;
+
+      const relGlobalId = this.generateGlobalId();
+      const relLine = `#${relId}=IFCRELDEFINESBYPROPERTIES('${relGlobalId}',$,$,$,(#${entityId}),#${qsetId});`;
+      lines.push(relLine);
+    }
+
+    return { lines, count };
+  }
+
+  /**
+   * Map QuantityType to IFC STEP entity type
+   */
+  private quantityTypeToIfcType(type: QuantityType): string {
+    switch (type) {
+      case QuantityType.Length: return 'IFCQUANTITYLENGTH';
+      case QuantityType.Area: return 'IFCQUANTITYAREA';
+      case QuantityType.Volume: return 'IFCQUANTITYVOLUME';
+      case QuantityType.Count: return 'IFCQUANTITYCOUNT';
+      case QuantityType.Weight: return 'IFCQUANTITYWEIGHT';
+      case QuantityType.Time: return 'IFCQUANTITYTIME';
+      default: return 'IFCQUANTITYCOUNT';
+    }
+  }
+
+  /**
+   * Serialize a property value to STEP format
+   */
+  private serializePropertyValue(value: unknown, type: PropertyValueType): string {
+    if (value === null || value === undefined) {
+      return '$';
+    }
+
+    switch (type) {
+      case PropertyValueType.String:
+      case PropertyValueType.Label:
+      case PropertyValueType.Text:
+        return `IFCLABEL('${this.escapeStepString(String(value))}')`;
+
+      case PropertyValueType.Identifier:
+        return `IFCIDENTIFIER('${this.escapeStepString(String(value))}')`;
+
+      case PropertyValueType.Real:
+        const num = Number(value);
+        if (!Number.isFinite(num)) return '$';
+        return `IFCREAL(${num.toString().includes('.') ? num : num + '.'})`;
+
+      case PropertyValueType.Integer:
+        return `IFCINTEGER(${Math.round(Number(value))})`;
+
+      case PropertyValueType.Boolean:
+      case PropertyValueType.Logical:
+        if (value === true) return `IFCBOOLEAN(.T.)`;
+        if (value === false) return `IFCBOOLEAN(.F.)`;
+        return `IFCLOGICAL(.U.)`;
+
+      case PropertyValueType.Enum:
+        return `.${String(value).toUpperCase()}.`;
+
+      case PropertyValueType.List:
+        if (Array.isArray(value)) {
+          const items = value.map(v => this.serializePropertyValue(v, PropertyValueType.String));
+          return `(${items.join(',')})`;
+        }
+        return '$';
+
+      default:
+        return `IFCLABEL('${this.escapeStepString(String(value))}')`;
+    }
+  }
+
+  /**
+   * Rewrite root IFC attributes directly on the original STEP entity line.
+   */
+  private applyAttributeMutations(
+    entityText: string,
+    entityType: string,
+    attributeMutations: Map<string, string>,
+  ): string {
+    const openParen = entityText.indexOf('(');
+    const closeParen = entityText.lastIndexOf(');');
+    if (openParen < 0 || closeParen < openParen) {
+      return entityText;
+    }
+
+    const attrNames = getAttributeNames(entityType);
+    if (attrNames.length === 0) {
+      return entityText;
+    }
+
+    const args = this.splitTopLevelArgs(entityText.slice(openParen + 1, closeParen));
+    let changed = false;
+
+    for (const [attrName, value] of attributeMutations) {
+      const index = attrNames.indexOf(attrName);
+      if (index < 0 || index >= args.length) continue;
+      args[index] = this.serializeAttributeValue(value, args[index]);
+      changed = true;
+    }
+
+    if (!changed) {
+      return entityText;
+    }
+
+    return `${entityText.slice(0, openParen + 1)}${args.join(',')}${entityText.slice(closeParen)}`;
+  }
+
+  private serializeAttributeValue(value: string, currentToken: string): string {
+    const trimmed = value.trim();
+    const current = currentToken.trim();
+
+    if (value === '') return '$';
+    if (trimmed === '$' || trimmed === '*') return trimmed;
+    if (/^#\d+$/.test(trimmed)) return trimmed;
+
+    if (/^\.[A-Z0-9_]+\.$/i.test(current) || /^\.[A-Z0-9_]+\.$/i.test(trimmed)) {
+      return `.${trimmed.replace(/^\./, '').replace(/\.$/, '').toUpperCase()}.`;
+    }
+
+    if (/^(?:\.T\.|\.F\.|\.U\.)$/i.test(current)) {
+      const normalized = trimmed.toLowerCase();
+      if (normalized === 'true' || normalized === '.t.') return '.T.';
+      if (normalized === 'false' || normalized === '.f.') return '.F.';
+      return '.U.';
+    }
+
+    if (/^-?\d+(?:\.\d+)?(?:E[+-]?\d+)?$/i.test(trimmed) && /^-?\d/.test(current)) {
+      const numberValue = Number(trimmed);
+      if (!Number.isFinite(numberValue)) return '$';
+      return current.includes('.') || /E/i.test(current)
+        ? this.toStepReal(numberValue)
+        : String(numberValue);
+    }
+
+    return serializeValue(value);
+  }
+
+  private splitTopLevelArgs(text: string): string[] {
+    const parts: string[] = [];
+    let current = '';
+    let depth = 0;
+    let inString = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      current += char;
+
+      if (inString) {
+        if (char === '\'') {
+          if (text[i + 1] === '\'') {
+            current += text[i + 1];
+            i++;
+          } else {
+            inString = false;
+          }
+        }
+        continue;
+      }
+
+      if (char === '\'') {
+        inString = true;
+        continue;
+      }
+
+      if (char === '(') {
+        depth++;
+        continue;
+      }
+
+      if (char === ')') {
+        depth--;
+        continue;
+      }
+
+      if (char === ',' && depth === 0) {
+        parts.push(current.slice(0, -1).trim());
+        current = '';
+      }
+    }
+
+    if (current.trim() || text.endsWith(',')) {
+      parts.push(current.trim());
+    }
+
+    return parts;
+  }
+
+  /**
+   * Convert a number to a valid STEP REAL literal.
+   * Handles NaN/Infinity (→ 0.) and ensures a decimal point is present.
+   */
+  private toStepReal(v: number): string {
+    if (!Number.isFinite(v)) return '0.';
+    const s = v.toString();
+    return s.includes('.') ? s : s + '.';
+  }
+
+  /**
+   * Escape a string for STEP format
+   */
+  private escapeStepString(str: string): string {
+    return str
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "''");
+  }
+
+  /**
+   * Generate a new IFC GlobalId (22 character base64)
+   */
+  private generateGlobalId(): string {
+    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$';
+    let result = '';
+    for (let i = 0; i < 22; i++) {
+      result += chars[Math.floor(Math.random() * 64)];
+    }
+    return result;
+  }
+
+  /**
+   * Find the maximum EXPRESS ID in the data store
+   */
+  private findMaxExpressId(): number {
+    let max = 0;
+    for (const [id] of this.dataStore.entityIndex.byId) {
+      if (id > max) max = id;
+    }
+    return max;
+  }
+
+  /**
+   * Find a unit entity ID by name (simplified - returns null for now)
+   */
+  private findUnitId(_unitName: string): number {
+    // TODO: Implement unit lookup from data store
+    return 0;
+  }
+
+  /**
+   * Check if an entity type is a geometry-related type
+   */
+  private isGeometryEntity(type: string): boolean {
+    const geometryTypes = new Set([
+      'IFCCARTESIANPOINT',
+      'IFCDIRECTION',
+      'IFCAXIS2PLACEMENT2D',
+      'IFCAXIS2PLACEMENT3D',
+      'IFCLOCALPLACEMENT',
+      'IFCSHAPEREPRESENTATION',
+      'IFCPRODUCTDEFINITIONSHAPE',
+      'IFCGEOMETRICREPRESENTATIONCONTEXT',
+      'IFCGEOMETRICREPRESENTATIONSUBCONTEXT',
+      'IFCEXTRUDEDAREASOLID',
+      'IFCFACETEDBREP',
+      'IFCPOLYLOOP',
+      'IFCFACE',
+      'IFCFACEOUTERBOUND',
+      'IFCCLOSEDSHELL',
+      'IFCRECTANGLEPROFILEDEF',
+      'IFCCIRCLEPROFILEDEF',
+      'IFCARBITRARYCLOSEDPROFILEDEF',
+      'IFCPOLYLINE',
+      'IFCTRIMMEDCURVE',
+      'IFCBSPLINECURVE',
+      'IFCBSPLINESURFACE',
+      'IFCTRIANGULATEDFACESET',
+      'IFCPOLYGONALFACE',
+      'IFCINDEXEDPOLYGONALFACE',
+      'IFCPOLYGONALFACESET',
+      'IFCSTYLEDITEM',
+      'IFCPRESENTATIONSTYLEASSIGNMENT',
+      'IFCSURFACESTYLE',
+      'IFCSURFACESTYLERENDERING',
+      'IFCCOLOURRGB',
+    ]);
+    return geometryTypes.has(type);
+  }
+
+  /**
+   * Get entity IDs related by IfcRelDefinesByProperties (the related objects)
+   */
+  private getRelatedEntities(relId: number): number[] {
+    const entityRef = this.dataStore.entityIndex.byId.get(relId);
+    if (!entityRef || !this.dataStore.source) return [];
+
+    const decoder = new TextDecoder();
+    const entityText = decoder.decode(
+      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
+    );
+
+    // Parse IfcRelDefinesByProperties: #ID=IFCRELDEFINESBYPROPERTIES('guid',$,$,$,(#objects),#pset);
+    // The 5th argument (index 4) is the list of related objects
+    const match = entityText.match(/\(([^)]+)\)\s*,\s*#(\d+)\s*\)\s*;/);
+    if (!match) return [];
+
+    const objectsList = match[1];
+    const refs: number[] = [];
+    const refMatches = objectsList.matchAll(/#(\d+)/g);
+    for (const m of refMatches) {
+      refs.push(parseInt(m[1], 10));
+    }
+    return refs;
+  }
+
+  /**
+   * Get the property set ID from IfcRelDefinesByProperties
+   */
+  private getRelatedPropertySet(relId: number): number | null {
+    const entityRef = this.dataStore.entityIndex.byId.get(relId);
+    if (!entityRef || !this.dataStore.source) return null;
+
+    const decoder = new TextDecoder();
+    const entityText = decoder.decode(
+      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
+    );
+
+    // Last #ID before the closing );
+    const match = entityText.match(/,\s*#(\d+)\s*\)\s*;$/);
+    if (!match) return null;
+    return parseInt(match[1], 10);
+  }
+
+  /**
+   * Get the name of a property set by parsing the entity
+   */
+  private getPropertySetName(psetId: number): string | null {
+    const entityRef = this.dataStore.entityIndex.byId.get(psetId);
+    if (!entityRef || !this.dataStore.source) return null;
+
+    const decoder = new TextDecoder();
+    const entityText = decoder.decode(
+      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
+    );
+
+    // Parse: IFCPROPERTYSET('guid',$,'Name',$,...) - Name is 3rd argument
+    const match = entityText.match(/IFCPROPERTYSET\s*\([^,]*,[^,]*,'([^']*)'/i);
+    if (!match) return null;
+    return match[1];
+  }
+
+  /**
+   * Get the name of an element quantity set by parsing the entity
+   */
+  private getElementQuantityName(entityId: number): string | null {
+    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
+    if (!entityRef || !this.dataStore.source) return null;
+
+    const decoder = new TextDecoder();
+    const entityText = decoder.decode(
+      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
+    );
+
+    // Parse: IFCELEMENTQUANTITY('guid',$,'Name',...) - Name is 3rd argument
+    const match = entityText.match(/IFCELEMENTQUANTITY\s*\([^,]*,[^,]*,'([^']*)'/i);
+    if (!match) return null;
+    return match[1];
+  }
+
+  /**
+   * Get IDs of properties in a property set
+   */
+  private getPropertyIdsInSet(psetId: number): number[] {
+    const entityRef = this.dataStore.entityIndex.byId.get(psetId);
+    if (!entityRef || !this.dataStore.source) return [];
+
+    const decoder = new TextDecoder();
+    const entityText = decoder.decode(
+      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
+    );
+
+    // Parse: IFCPROPERTYSET(...,(#prop1,#prop2,...)); - Last argument is properties list
+    const match = entityText.match(/\(\s*(#[^)]+)\s*\)\s*\)\s*;$/);
+    if (!match) return [];
+
+    const propsList = match[1];
+    const ids: number[] = [];
+    const refMatches = propsList.matchAll(/#(\d+)/g);
+    for (const m of refMatches) {
+      ids.push(parseInt(m[1], 10));
+    }
+    return ids;
+  }
+
+  /**
+   * Check whether an entity is an IFC type object (e.g. IfcWallType).
+   */
+  private isTypeEntity(entityId: number): boolean {
+    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
+    return entityRef?.type.toUpperCase().endsWith('TYPE') ?? false;
+  }
+
+  /**
+   * Get the full HasPropertySets ID list from a type entity.
+   * This preserves both property and quantity definitions already assigned there.
+   */
+  private getTypeOwnedHasPropertySetIds(entityId: number): number[] {
+    if (!this.entityExtractor) return [];
+    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
+    if (!entityRef) return [];
+
+    const entity = this.entityExtractor.extractEntity(entityRef);
+    const hasPropertySets = entity?.attributes?.[5];
+    if (!Array.isArray(hasPropertySets)) return [];
+
+    return hasPropertySets.filter((value): value is number => typeof value === 'number');
+  }
+
+  /**
+   * Rewrite a type entity so its HasPropertySets attribute points to replacement psets.
+   */
+  private rewriteTypeEntityHasPropertySets(
+    entityId: number,
+    originalPsetIds: number[],
+    affectedPsetNames: Set<string>,
+    replacementPsetIds: Map<string, number>
+  ): string | null {
+    const rewrittenIds: number[] = [];
+    const usedReplacementNames = new Set<string>();
+
+    for (const psetId of originalPsetIds) {
+      const psetName = this.getPropertySetName(psetId);
+      if (psetName && affectedPsetNames.has(psetName)) {
+        const replacementId = replacementPsetIds.get(psetName);
+        if (replacementId !== undefined) {
+          rewrittenIds.push(replacementId);
+          usedReplacementNames.add(psetName);
+        }
+        continue;
+      }
+      rewrittenIds.push(psetId);
+    }
+
+    for (const [psetName, psetId] of replacementPsetIds) {
+      if (!usedReplacementNames.has(psetName)) {
+        rewrittenIds.push(psetId);
+      }
+    }
+
+    const attrValue = rewrittenIds.length > 0
+      ? `(${rewrittenIds.map(id => `#${id}`).join(',')})`
+      : '$';
+
+    return this.replaceEntityAttribute(entityId, 5, attrValue);
+  }
+
+  /**
+   * Replace a single top-level STEP attribute in an entity line.
+   */
+  private replaceEntityAttribute(entityId: number, attrIndex: number, replacement: string): string | null {
+    const entityRef = this.dataStore.entityIndex.byId.get(entityId);
+    if (!entityRef || !this.dataStore.source) return null;
+
+    const decoder = new TextDecoder();
+    const entityText = decoder.decode(
+      this.dataStore.source.subarray(entityRef.byteOffset, entityRef.byteOffset + entityRef.byteLength)
+    );
+
+    const match = entityText.match(/^(#\d+\s*=\s*\w+\()([\s\S]*)(\)\s*;)\s*$/);
+    if (!match) return null;
+
+    const [, prefix, attrsText, suffix] = match;
+    const attrs = this.splitTopLevelStepArguments(attrsText);
+    if (attrIndex >= attrs.length) return null;
+
+    attrs[attrIndex] = replacement;
+    return `${prefix}${attrs.join(',')}${suffix}`;
+  }
+
+  /**
+   * Split a STEP argument list on top-level commas while preserving nested syntax.
+   */
+  private splitTopLevelStepArguments(input: string): string[] {
+    const parts: string[] = [];
+    let current = '';
+    let depth = 0;
+    let inString = false;
+
+    for (let i = 0; i < input.length; i++) {
+      const char = input[i];
+
+      if (char === "'") {
+        current += char;
+        if (inString && i + 1 < input.length && input[i + 1] === "'") {
+          current += input[i + 1];
+          i++;
+          continue;
+        }
+        inString = !inString;
+        continue;
+      }
+
+      if (!inString) {
+        if (char === '(') depth++;
+        else if (char === ')') depth--;
+        else if (char === ',' && depth === 0) {
+          parts.push(current);
+          current = '';
+          continue;
+        }
+      }
+
+      current += char;
+    }
+
+    parts.push(current);
+    return parts;
+  }
+}
+
+/**
+ * Quick export function for simple use cases.
+ * Returns content as a string (may fail for very large files due to V8 string limit).
+ * For large files, use StepExporter directly and work with the Uint8Array content.
+ */
+export function exportToStep(
+  dataStore: IfcDataStore,
+  options?: Partial<StepExportOptions>
+): string {
+  const exporter = new StepExporter(dataStore);
+  const result = exporter.export({
+    schema: 'IFC4',
+    ...options,
+  });
+  return new TextDecoder().decode(result.content);
+}
+
+/**
+ * Assemble a STEP file from header and entity lines as a Uint8Array.
+ * Encodes each entity individually to avoid hitting V8's ~256 MB string length limit
+ * when exporting large models.
+ */
+function assembleStepBytes(header: string, entities: string[]): Uint8Array {
+  const encoder = new TextEncoder();
+
+  const headBytes = encoder.encode(`${header}DATA;\n`);
+  const tailBytes = encoder.encode('ENDSEC;\nEND-ISO-10303-21;\n');
+  const newline = encoder.encode('\n');
+
+  // Calculate total size
+  let totalSize = headBytes.byteLength + tailBytes.byteLength;
+  const entityBytes: Uint8Array[] = new Array(entities.length);
+  for (let i = 0; i < entities.length; i++) {
+    entityBytes[i] = encoder.encode(entities[i]);
+    totalSize += entityBytes[i].byteLength + newline.byteLength;
+  }
+
+  // Assemble into a single buffer
+  const result = new Uint8Array(totalSize);
+  let offset = 0;
+
+  result.set(headBytes, offset);
+  offset += headBytes.byteLength;
+
+  for (let i = 0; i < entityBytes.length; i++) {
+    result.set(entityBytes[i], offset);
+    offset += entityBytes[i].byteLength;
+    result.set(newline, offset);
+    offset += newline.byteLength;
+  }
+
+  result.set(tailBytes, offset);
+
+  return result;
+}
