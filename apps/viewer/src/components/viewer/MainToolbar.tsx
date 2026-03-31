@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import React, { useRef, useCallback, useEffect, useMemo } from 'react';
+import React, { useRef, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   FolderOpen,
   Download,
@@ -37,6 +37,8 @@ import {
   Layout,
   LayoutTemplate,
   FileCode2,
+  GitBranch,
+  Activity,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
@@ -67,6 +69,8 @@ import { ExportChangesButton } from './ExportChangesButton';
 import { useFloorplanView } from '@/hooks/useFloorplanView';
 import { recordRecentFiles, cacheFileBlobs } from '@/lib/recent-files';
 import { ThemeSwitch } from './ThemeSwitch';
+import { VersionBridgeDialog } from './VersionBridgeDialog';
+import { SemanticHealthDialog } from './SemanticHealthDialog';
 import { toast } from '@/components/ui/toast';
 
 type Tool = 'select' | 'walk' | 'measure' | 'section';
@@ -195,6 +199,44 @@ export function MainToolbar({ onShowShortcuts }: MainToolbarProps = {} as MainTo
   const setLensPanelVisible = useViewerStore((state) => state.setLensPanelVisible);
   const scriptPanelVisible = useViewerStore((state) => state.scriptPanelVisible);
   const setScriptPanelVisible = useViewerStore((state) => state.setScriptPanelVisible);
+
+  // Version Bridge dialog state
+  const [versionBridgeOpen, setVersionBridgeOpen] = useState(false);
+  const [semanticHealthOpen, setSemanticHealthOpen] = useState(false);
+
+  // Pick first loaded model as the active one for Version Bridge.
+  // Fallback to legacy single-model path when federation is not used.
+  const activeModel = useMemo(() => {
+    // Federated models path
+    const iter = models.values().next();
+    if (!iter.done) {
+      return iter.value;
+    }
+
+    // Legacy single-model path: synthesize a minimal FederatedModel from ifcDataStore
+    if (ifcDataStore) {
+      const schemaVersion = (ifcDataStore as any).schemaVersion ?? 'IFC4';
+      const entityTable = ifcDataStore.entities;
+      const maxExpressId =
+        entityTable && entityTable.count > 0 ? entityTable.expressId[entityTable.count - 1] : 0;
+
+      return {
+        id: 'legacy',
+        name: 'Current model',
+        ifcDataStore,
+        geometryResult: geometryResult ?? null,
+        visible: true,
+        collapsed: false,
+        schemaVersion,
+        loadedAt: Date.now(),
+        fileSize: (ifcDataStore as any).fileSize ?? 0,
+        idOffset: 0,
+        maxExpressId,
+      } as any;
+    }
+
+    return null;
+  }, [models, ifcDataStore, geometryResult]);
 
   // Check which type geometries exist across ALL loaded models (federation-aware).
   // PERF: Use meshes.length as dep proxy instead of full geometryResult, and
@@ -737,6 +779,42 @@ export function MainToolbar({ onShowShortcuts }: MainToolbarProps = {} as MainTo
 
       <Separator orientation="vertical" className="h-6 mx-1" />
 
+      {/* ── Version Bridge ── */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={!activeModel}
+            onClick={(e) => {
+              (e.currentTarget as HTMLButtonElement).blur();
+              if (activeModel) setVersionBridgeOpen(true);
+            }}
+          >
+            <GitBranch className="h-4 w-4" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>Version Bridge (IFC Migration)</TooltipContent>
+      </Tooltip>
+
+      {/* ── Semantic Health ── */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            disabled={!activeModel}
+            onClick={(e) => {
+              (e.currentTarget as HTMLButtonElement).blur();
+              if (activeModel) setSemanticHealthOpen(true);
+            }}
+          >
+            <Activity className="h-4 w-4" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>Semantic Health (Model Quality)</TooltipContent>
+      </Tooltip>
+
       {/* ── Navigation Tools ── */}
       <ToolButton tool="select" icon={MousePointer2} label="Select" shortcut="V" activeTool={activeTool} onToolChange={setActiveTool} />
       <ToolButton tool="walk" icon={PersonStanding} label="Walk Mode" shortcut="C" activeTool={activeTool} onToolChange={setActiveTool} />
@@ -984,6 +1062,19 @@ export function MainToolbar({ onShowShortcuts }: MainToolbarProps = {} as MainTo
           <TooltipContent>Info (?)</TooltipContent>
         </Tooltip>
       </div>
+
+      {/* Version Bridge Dialog */}
+      <VersionBridgeDialog
+        open={versionBridgeOpen}
+        onClose={() => setVersionBridgeOpen(false)}
+        model={activeModel}
+      />
+
+      <SemanticHealthDialog
+        open={semanticHealthOpen}
+        onClose={() => setSemanticHealthOpen(false)}
+        model={activeModel}
+      />
 
     </div>
   );

@@ -23,6 +23,7 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { PropertySetCard } from './PropertySetCard';
 import { GeoreferencingPanel } from './GeoreferencingPanel';
+import { SemanticRepairPanel } from '@/features/semantic-repair/components/SemanticRepairPanel';
 import type { PropertySet } from './encodingUtils';
 import type { FederatedModel } from '@/store/types';
 import { extractGeoreferencingOnDemand, extractLengthUnitScale, type IfcDataStore } from '@ifc-lite/parser';
@@ -212,7 +213,17 @@ export function ModelMetadataPanel({ model }: { model: FederatedModel }) {
         </div>
 
         {/* Georeferencing */}
-        <GeoreferencingPanel georef={georef} modelId={model.id} enableEditing schemaVersion={model.schemaVersion} coordinateInfo={model.geometryResult?.coordinateInfo} geometryResult={model.geometryResult} />
+        <GeoreferencingPanel
+          georef={georef}
+          modelId={model.id}
+          enableEditing
+          schemaVersion={model.schemaVersion}
+          coordinateInfo={model.geometryResult?.coordinateInfo}
+          geometryResult={model.geometryResult}
+        />
+
+        {/* Semantic health / quality analysis */}
+        <SemanticRepairPanel model={model} />
 
         {/* IfcProject Data */}
         {projectData && (
@@ -262,6 +273,7 @@ export function ModelMetadataPanel({ model }: { model: FederatedModel }) {
             )}
           </div>
         )}
+
       </ScrollArea>
     </div>
   );
