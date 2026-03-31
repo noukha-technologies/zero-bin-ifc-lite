@@ -121,20 +121,20 @@ export function ViewerLayout() {
                   <AnalyticsPanel />
                 </div>
               ) : (
-                /* Sidebar | viewport | right content panel */
+                /* Sidebar | viewport (top) | content panel (bottom) */
                 <div className="flex-1 min-h-0 min-w-0">
-                  <PanelGroup orientation="horizontal" className="h-full">
-                    <Panel id="viewport-panel" defaultSize={60} minSize={25}>
+                  <PanelGroup orientation="vertical" className="h-full">
+                    <Panel id="viewport-panel" defaultSize={50} minSize={10} maxSize={90}>
                       <div className="h-full w-full overflow-hidden">
                         <ViewportContainer />
                       </div>
                     </Panel>
-                    <PanelResizeHandle className="w-1.5 bg-border hover:bg-primary/50 active:bg-primary/70 transition-colors cursor-col-resize" />
+                    <PanelResizeHandle className="h-1.5 bg-border hover:bg-primary/50 active:bg-primary/70 transition-colors cursor-row-resize" />
                     <Panel
                       id="right-panel"
-                      defaultSize={40}
-                      minSize={20}
-                      maxSize={75}
+                      defaultSize={50}
+                      minSize={10}
+                      maxSize={90}
                       collapsible
                       collapsedSize={0}
                       panelRef={rightPanelRef}
@@ -143,7 +143,7 @@ export function ViewerLayout() {
                         if (collapsed !== rightPanelCollapsed) setRightPanelCollapsed(collapsed);
                       }}
                     >
-                      <div className="h-full w-full overflow-hidden panel-container">
+                      <div className="h-full w-full min-h-0 overflow-auto panel-container">
                         {activeDashboardPanel === 'hierarchy' && <HierarchyPanel />}
                         {activeDashboardPanel === 'properties' && <PropertiesPanel />}
                         {activeDashboardPanel === 'bcf' && <BCFPanel onClose={() => setBcfPanelVisible(false)} />}
