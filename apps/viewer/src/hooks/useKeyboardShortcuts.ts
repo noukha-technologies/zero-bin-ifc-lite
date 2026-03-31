@@ -197,7 +197,7 @@ export function useKeyboardShortcuts(options: KeyboardShortcutsOptions = {}) {
         state.setOverridesPanelVisible(false);
         state.setChatPanelVisible(false);
         state.setSheetPanelVisible(false);
-        state.setLeftPanelCollapsed(false);
+        state.setActiveDashboardPanel('hierarchy');
         state.setRightPanelCollapsed(false);
       }
 

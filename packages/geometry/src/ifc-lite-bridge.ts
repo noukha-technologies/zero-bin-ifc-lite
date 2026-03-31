@@ -84,7 +84,10 @@ export class IfcLiteBridge {
           await initThreadPool(threads);
           log.info(`Thread pool initialized with ${threads} threads`);
         } catch (e) {
-          log.warn('Thread pool init failed, falling back to single-threaded geometry processing', { data: e });
+          const meta: Record<string, unknown> = {
+            data: e instanceof Error ? { message: e.message, name: e.name } : { value: String(e) },
+          };
+          log.warn('Thread pool init failed, falling back to single-threaded geometry processing', meta);
         }
       } else {
         log.warn('SharedArrayBuffer unavailable (missing COOP/COEP headers?) — geometry processing will be single-threaded');

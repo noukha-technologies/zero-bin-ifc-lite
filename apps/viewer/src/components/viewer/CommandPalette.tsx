@@ -39,6 +39,7 @@ import {
   Building2,
   Layout,
   TreeDeciduous,
+  BarChart3,
   FileCode2,
   MessageSquare,
   ClipboardCheck,
@@ -179,47 +180,36 @@ function downloadBlob(data: BlobPart, name: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
-/** Exclusively activate a right-panel content panel (BCF / IDS / Lens).
- *  Closes all others first so the if-else chain in ViewerLayout renders it.
- *  If the target is already active, closes it (back to Properties). */
+/** Activate a dashboard panel (BCF / IDS / Lens). If already active, close content panel. */
 function activateRightPanel(panel: 'bcf' | 'ids' | 'lens') {
   const s = useViewerStore.getState();
-  const isActive =
-    panel === 'bcf' ? s.bcfPanelVisible :
-    panel === 'ids' ? s.idsPanelVisible :
-    s.lensPanelVisible;
+  const isActive = s.activeDashboardPanel === panel;
 
-  // Close all content panels
-  s.setBcfPanelVisible(false);
-  s.setIdsPanelVisible(false);
-  s.setLensPanelVisible(false);
-
-  if (!isActive) {
-    // Open the target, expand right panel
-    s.setRightPanelCollapsed(false);
-    if (panel === 'bcf') s.setBcfPanelVisible(true);
-    else if (panel === 'ids') s.setIdsPanelVisible(true);
-    else s.setLensPanelVisible(true);
+  if (isActive) {
+    s.setRightPanelCollapsed(true);
+    return;
   }
-  // If was active → all closed → falls back to Properties
+  s.setActiveDashboardPanel(panel);
+  s.setBcfPanelVisible(panel === 'bcf');
+  s.setIdsPanelVisible(panel === 'ids');
+  s.setLensPanelVisible(panel === 'lens');
+  s.setRightPanelCollapsed(false);
 }
 
-/** Exclusively activate a bottom panel (Script / List).
- *  Closes the other first so the if-else chain in ViewerLayout renders it.
- *  If the target is already active, closes it. */
+/** Activate a dashboard panel (Script / List). If already active, close content panel. */
 function activateBottomPanel(panel: 'script' | 'list') {
   const s = useViewerStore.getState();
-  const isActive = panel === 'script' ? s.scriptPanelVisible : s.listPanelVisible;
+  const id = panel === 'script' ? 'script' : 'list';
+  const isActive = s.activeDashboardPanel === id;
 
-  // Close all bottom panels
-  s.setScriptPanelVisible(false);
-  s.setListPanelVisible(false);
-
-  if (!isActive) {
-    s.setRightPanelCollapsed(false);
-    if (panel === 'script') s.setScriptPanelVisible(true);
-    else s.setListPanelVisible(true);
+  if (isActive) {
+    s.setRightPanelCollapsed(true);
+    return;
   }
+  s.setActiveDashboardPanel(id);
+  s.setScriptPanelVisible(panel === 'script');
+  s.setListPanelVisible(panel === 'list');
+  s.setRightPanelCollapsed(false);
 }
 
 // ── Component ──────────────────────────────────────────────────────────
@@ -358,9 +348,11 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     // ── Panels ──
     c.push(
       { id: 'panel:properties', label: 'Properties', keywords: 'attributes panel right', category: 'Panels', icon: Layout,
-        action: () => { const s = useViewerStore.getState(); s.setRightPanelCollapsed(!s.rightPanelCollapsed); } },
+        action: () => { const s = useViewerStore.getState(); s.setActiveDashboardPanel('properties'); s.setRightPanelCollapsed(!s.rightPanelCollapsed); } },
       { id: 'panel:tree', label: 'Spatial Tree', keywords: 'hierarchy left panel', category: 'Panels', icon: TreeDeciduous,
-        action: () => { const s = useViewerStore.getState(); s.setLeftPanelCollapsed(!s.leftPanelCollapsed); } },
+        action: () => { const s = useViewerStore.getState(); s.setActiveDashboardPanel('hierarchy'); s.setRightPanelCollapsed(false); } },
+      { id: 'panel:analytics', label: 'Analytics', keywords: 'stats charts walls rooms doors windows insights', category: 'Panels', icon: BarChart3,
+        action: () => { const s = useViewerStore.getState(); s.setActiveDashboardPanel('analytics'); s.setRightPanelCollapsed(false); } },
       { id: 'panel:script', label: 'Script Editor', keywords: 'code automation console', category: 'Panels', icon: FileCode2,
         action: () => { activateBottomPanel('script'); } },
       { id: 'panel:bcf', label: 'BCF Issues', keywords: 'collaboration topics comments viewpoint', category: 'Panels', icon: MessageSquare,

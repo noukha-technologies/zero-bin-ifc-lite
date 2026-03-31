@@ -183,6 +183,7 @@ export function MainToolbar({ onShowShortcuts }: MainToolbarProps = {} as MainTo
   const listPanelVisible = useViewerStore((state) => state.listPanelVisible);
   const setListPanelVisible = useViewerStore((state) => state.setListPanelVisible);
   const setRightPanelCollapsed = useViewerStore((state) => state.setRightPanelCollapsed);
+  const setActiveDashboardPanel = useViewerStore((state) => state.setActiveDashboardPanel);
   const projectionMode = useViewerStore((state) => state.projectionMode);
   const toggleProjectionMode = useViewerStore((state) => state.toggleProjectionMode);
   // Basket presentation state
@@ -370,9 +371,10 @@ export function MainToolbar({ onShowShortcuts }: MainToolbarProps = {} as MainTo
     setListPanelVisible(nextListVisible);
 
     if (nextScriptVisible || nextListVisible) {
+      setActiveDashboardPanel(isScriptPanel ? 'script' : 'list');
       setRightPanelCollapsed(false);
     }
-  }, [listPanelVisible, scriptPanelVisible, setListPanelVisible, setRightPanelCollapsed, setScriptPanelVisible]);
+  }, [listPanelVisible, scriptPanelVisible, setListPanelVisible, setRightPanelCollapsed, setScriptPanelVisible, setActiveDashboardPanel]);
 
   const handleToggleRightPanel = useCallback((panel: 'bcf' | 'ids' | 'lens') => {
     const nextBcfVisible = panel === 'bcf' ? !bcfPanelVisible : false;
@@ -384,6 +386,7 @@ export function MainToolbar({ onShowShortcuts }: MainToolbarProps = {} as MainTo
     setLensPanelVisible(nextLensVisible);
 
     if (nextBcfVisible || nextIdsVisible || nextLensVisible) {
+      setActiveDashboardPanel(panel);
       setRightPanelCollapsed(false);
     }
   }, [
@@ -394,17 +397,21 @@ export function MainToolbar({ onShowShortcuts }: MainToolbarProps = {} as MainTo
     setIdsPanelVisible,
     setLensPanelVisible,
     setRightPanelCollapsed,
+    setActiveDashboardPanel,
   ]);
 
+  const rightPanelCollapsed = useViewerStore((state) => state.rightPanelCollapsed);
+  const activeDashboardPanel = useViewerStore((state) => state.activeDashboardPanel);
   const activeWorkspacePanels = useMemo(() => {
     const panels = new Set<WorkspacePanel>();
-    if (scriptPanelVisible) panels.add('script');
-    if (listPanelVisible) panels.add('list');
-    if (bcfPanelVisible) panels.add('bcf');
-    if (idsPanelVisible) panels.add('ids');
-    if (lensPanelVisible) panels.add('lens');
+    if (rightPanelCollapsed) return panels;
+    if (activeDashboardPanel === 'script') panels.add('script');
+    if (activeDashboardPanel === 'list') panels.add('list');
+    if (activeDashboardPanel === 'bcf') panels.add('bcf');
+    if (activeDashboardPanel === 'ids') panels.add('ids');
+    if (activeDashboardPanel === 'lens') panels.add('lens');
     return panels;
-  }, [bcfPanelVisible, idsPanelVisible, lensPanelVisible, listPanelVisible, scriptPanelVisible]);
+  }, [activeDashboardPanel, rightPanelCollapsed]);
 
   const workspacePanelLabel = useMemo(() => {
     if (activeWorkspacePanels.size === 0) return null;

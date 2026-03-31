@@ -10,10 +10,14 @@ import type { StateCreator } from 'zustand';
 import { UI_DEFAULTS } from '../constants.js';
 import type { ContactShadingQuality, SeparationLinesQuality } from '@ifc-lite/renderer';
 
+export type DashboardPanelId = 'hierarchy' | 'properties' | 'bcf' | 'ids' | 'list' | 'script' | 'lens' | 'analytics';
+
 export interface UISlice {
   // State
   leftPanelCollapsed: boolean;
   rightPanelCollapsed: boolean;
+  /** Active panel in side-based dashboard (which content shows in the right panel). */
+  activeDashboardPanel: DashboardPanelId;
   activeTool: string;
   theme: 'light' | 'dark';
   isMobile: boolean;
@@ -32,6 +36,7 @@ export interface UISlice {
   // Actions
   setLeftPanelCollapsed: (collapsed: boolean) => void;
   setRightPanelCollapsed: (collapsed: boolean) => void;
+  setActiveDashboardPanel: (panel: DashboardPanelId) => void;
   setActiveTool: (tool: string) => void;
   setTheme: (theme: 'light' | 'dark') => void;
   toggleTheme: () => void;
@@ -53,6 +58,7 @@ export const createUISlice: StateCreator<UISlice, [], [], UISlice> = (set, get) 
   // Initial state
   leftPanelCollapsed: false,
   rightPanelCollapsed: false,
+  activeDashboardPanel: 'hierarchy' as const,
   activeTool: UI_DEFAULTS.ACTIVE_TOOL,
   theme: UI_DEFAULTS.THEME,
   isMobile: false,
@@ -71,6 +77,7 @@ export const createUISlice: StateCreator<UISlice, [], [], UISlice> = (set, get) 
   // Actions
   setLeftPanelCollapsed: (leftPanelCollapsed) => set({ leftPanelCollapsed }),
   setRightPanelCollapsed: (rightPanelCollapsed) => set({ rightPanelCollapsed }),
+  setActiveDashboardPanel: (activeDashboardPanel) => set({ activeDashboardPanel }),
   setActiveTool: (activeTool) => set({ activeTool }),
 
   setTheme: (theme) => {
